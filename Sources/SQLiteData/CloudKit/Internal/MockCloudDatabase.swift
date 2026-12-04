@@ -448,6 +448,23 @@
       }
     }
 
+    package func allRecordIDs(
+      inZone zoneID: CKRecordZone.ID
+    ) throws -> [(recordID: CKRecord.ID, recordType: CKRecord.RecordType)] {
+      let accountStatus = container.accountStatus()
+      guard accountStatus == .available
+      else { throw ckError(forAccountStatus: accountStatus) }
+      try updateRateLimit()
+
+      return try state.withValue { state in
+        guard let zone = state.storage[zoneID]
+        else { throw CKError(.zoneNotFound) }
+        return zone.records.values
+          .sorted { ($0._recordChangeTag ?? 0) < ($1._recordChangeTag ?? 0) }
+          .map { (recordID: $0.recordID, recordType: $0.recordType) }
+      }
+    }
+
     private func updateRateLimit() throws {
       guard !_isRateLimitingDisabled else { return }
       try state.withValue { state in

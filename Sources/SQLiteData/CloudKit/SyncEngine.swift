@@ -963,12 +963,70 @@
       }
       let container = type(of: container).createContainer(identifier: metadata.containerIdentifier)
       _ = try await container.accept(metadata)
-      try await syncEngines.shared?.fetchChanges(
+      guard let sharedSyncEngine = syncEngines.shared
+      else { return }
+      try await sharedSyncEngine.fetchChanges(
         CKSyncEngine.FetchChangesOptions(
           scope: .zoneIDs([rootRecordID.zoneID]),
           operationGroup: nil
         )
       )
+      try await fetchRecordsMissingLocally(inZone: rootRecordID.zoneID, syncEngine: sharedSyncEngine)
+    }
+
+    /// Fetches the records of a shared zone that the shared sync engine did not deliver.
+    ///
+    /// When a participant leaves a share and later accepts it again, the shared `CKSyncEngine`
+    /// still holds the zone's change token from before they left (CloudKit does not report the
+    /// zone as deleted), so its fetch only returns records changed since then. The records that
+    /// did not change are on the server but no longer on this device. This lists the zone without
+    /// a change token and fetches every record that has no sync metadata here. Records with
+    /// metadata, including local deletions not yet sent, are left alone, and records deferred in
+    /// ``UnsyncedRecordID`` are retried by ``handleFetchedRecordZoneChanges``.
+    private func fetchRecordsMissingLocally(
+      inZone zoneID: CKRecordZone.ID,
+      syncEngine: any SyncEngineProtocol
+    ) async throws {
+      let database = syncEngine.database
+      let recordIDs = try await withRateLimiting {
+        try await database.allRecordIDs(inZone: zoneID)
+      }
+      .filter { $0.recordType != CKRecord.SystemType.share }
+      .map(\.recordID)
+
+      var missingRecordIDs: [CKRecord.ID] = []
+      for start in stride(from: 0, to: recordIDs.count, by: 500) {
+        let batch = Array(recordIDs[start..<min(start + 500, recordIDs.count)])
+        let knownRecordNames = try await metadatabase.read { db in
+          try SyncMetadata
+            .findAll(batch)
+            .select(\.recordName)
+            .fetchAll(db)
+        }
+        let known = Set(knownRecordNames)
+        missingRecordIDs += batch.filter { !known.contains($0.recordName) }
+      }
+      guard !missingRecordIDs.isEmpty
+      else { return }
+
+      var missingRecords: [CKRecord] = []
+      try await database.records(for: missingRecordIDs) { results in
+        for result in results.values {
+          switch result {
+          case .success(let record):
+            missingRecords.append(record)
+          case .failure(let error as CKError) where error.code == .unknownItem:
+            // NB: Deleted after the zone was listed.
+            continue
+          case .failure(let error):
+            throw error
+          }
+        }
+      }
+      guard !missingRecords.isEmpty
+      else { return }
+
+      await handleFetchedRecordZoneChanges(modifications: missingRecords, syncEngine: syncEngine)
     }
 
     /// Whether or not the ``SyncEngine`` is currently writing changes to the database.

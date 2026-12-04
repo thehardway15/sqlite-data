@@ -1,5 +1,6 @@
 #if canImport(CloudKit)
   public import CloudKit
+  import OrderedCollections
 
   package protocol CloudDatabase: AnyObject, Hashable, Sendable {
     var databaseScope: CKDatabase.Scope { get }
@@ -31,6 +32,13 @@
       saveResults: [CKRecordZone.ID: Result<CKRecordZone, any Error>],
       deleteResults: [CKRecordZone.ID: Result<Void, any Error>]
     )
+
+    /// The IDs and types of every record currently in a zone, fetched without a change token and
+    /// without any fields.
+    @available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
+    func allRecordIDs(
+      inZone zoneID: CKRecordZone.ID
+    ) async throws -> [(recordID: CKRecord.ID, recordType: CKRecord.RecordType)]
   }
 
   extension CloudDatabase {
@@ -70,7 +78,32 @@
     }
   }
 
-  extension CKDatabase: CloudDatabase {}
+  extension CKDatabase: CloudDatabase {
+    @available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
+    package func allRecordIDs(
+      inZone zoneID: CKRecordZone.ID
+    ) async throws -> [(recordID: CKRecord.ID, recordType: CKRecord.RecordType)] {
+      var recordTypesByID: OrderedDictionary<CKRecord.ID, CKRecord.RecordType> = [:]
+      var changeToken: CKServerChangeToken?
+      var moreComing = true
+      while moreComing {
+        let changes = try await recordZoneChanges(
+          inZoneWith: zoneID,
+          since: changeToken,
+          desiredKeys: []
+        )
+        for (recordID, result) in changes.modificationResultsByID {
+          recordTypesByID[recordID] = try result.get().record.recordType
+        }
+        for deletion in changes.deletions {
+          recordTypesByID[deletion.recordID] = nil
+        }
+        changeToken = changes.changeToken
+        moreComing = changes.moreComing
+      }
+      return recordTypesByID.map { (recordID: $0.key, recordType: $0.value) }
+    }
+  }
 
   final class AnyCloudDatabase: CloudDatabase {
     let rawValue: any CloudDatabase
@@ -124,6 +157,13 @@
         saving: recordZonesToSave,
         deleting: recordZoneIDsToDelete
       )
+    }
+
+    @available(macOS 12, iOS 15, tvOS 15, watchOS 8, *)
+    func allRecordIDs(
+      inZone zoneID: CKRecordZone.ID
+    ) async throws -> [(recordID: CKRecord.ID, recordType: CKRecord.RecordType)] {
+      try await rawValue.allRecordIDs(inZone: zoneID)
     }
 
     static func == (lhs: AnyCloudDatabase, rhs: AnyCloudDatabase) -> Bool {
