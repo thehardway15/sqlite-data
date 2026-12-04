@@ -48,6 +48,7 @@
     private let hasUncommittedPendingRecordZoneChanges = LockIsolated(false)
     private let activityCounts = LockIsolated(ActivityCounts())
     private let startTask = LockIsolated<Task<Void, Never>?>(nil)
+    private let missingRecordsTasks = LockIsolated<[CKRecordZone.ID: MissingRecordsTask]>([:])
     private let quotaExceeded = LockIsolated([CKDatabase.Scope.private: false, .shared: false])
     #if DEBUG && canImport(DeveloperToolsSupport)
       private let previewTimerTask = LockIsolated<Task<Void, Never>?>(nil)
@@ -439,6 +440,12 @@
     /// You must start the sync engine again using ``start()`` to synchronize the changes.
     public func stop() {
       guard isRunning else { return }
+      missingRecordsTasks.withValue {
+        for missingRecordsTask in $0.values {
+          missingRecordsTask.task.cancel()
+        }
+        $0.removeAll()
+      }
       #if DEBUG && canImport(DeveloperToolsSupport)
         previewTimerTask.withValue {
           $0?.cancel()
@@ -971,7 +978,78 @@
           operationGroup: nil
         )
       )
-      try await fetchRecordsMissingLocally(inZone: rootRecordID.zoneID, syncEngine: sharedSyncEngine)
+      var hasRootRecord = try await hasLocalRecord(rootRecordID)
+      if !hasRootRecord {
+        // NB: Right after accepting, the shared engine may not yet track the owner's zone, and a
+        //     fetch scoped to it then returns at once without fetching anything. A full fetch
+        //     looks up the database's zones first, so it fetches the new zone too. This keeps a
+        //     fresh share from being mistaken for one left earlier.
+        try await sharedSyncEngine.fetchChanges(CKSyncEngine.FetchChangesOptions())
+        hasRootRecord = try await hasLocalRecord(rootRecordID)
+      }
+      guard isRunning
+      else { return }
+
+      // NB: Listing the zone covers every record shared with this user in the owner's zone, which
+      //     can take a while. Only wait for it when the root record itself did not come back, so a
+      //     participant returning to a share they left does not land in an empty share. Otherwise
+      //     the share is usable now and anything else missing arrives in the background.
+      guard hasRootRecord
+      else {
+        try await fetchRecordsMissingLocally(inZone: rootRecordID.zoneID, syncEngine: sharedSyncEngine)
+        return
+      }
+      let zoneID = rootRecordID.zoneID
+      let id = UUID()
+      // NB: A listing started for an earlier share in this zone may predate this share's records,
+      //     so it is replaced. Listings for other zones keep running.
+      missingRecordsTasks.withValue {
+        $0[zoneID]?.task.cancel()
+        $0[zoneID] = MissingRecordsTask(
+          id: id,
+          task: Task { [weak self] in
+            guard let self else { return }
+            defer {
+              missingRecordsTasks.withValue {
+                if $0[zoneID]?.id == id {
+                  $0[zoneID] = nil
+                }
+              }
+            }
+            do {
+              try await fetchRecordsMissingLocally(inZone: zoneID, syncEngine: sharedSyncEngine)
+            } catch is CancellationError {
+            } catch {
+              logger.error(
+                "Fetching records missing after accepting a share failed: \(error.localizedDescription)"
+              )
+            }
+          }
+        )
+      }
+    }
+
+    private struct MissingRecordsTask {
+      let id: UUID
+      let task: Task<Void, Never>
+    }
+
+    /// Whether a record has sync metadata here that is not waiting to be deleted.
+    private func hasLocalRecord(_ recordID: CKRecord.ID) async throws -> Bool {
+      try await metadatabase.read { db in
+        try SyncMetadata
+          .find(recordID)
+          .where { !$0._isDeleted }
+          .fetchCount(db) > 0
+      }
+    }
+
+    /// Waits for records fetched in the background after ``acceptShare(metadata:)`` to arrive.
+    package func waitForMissingRecords() async {
+      let tasks = missingRecordsTasks.withValue { $0.values.map(\.task) }
+      for task in tasks {
+        await task.value
+      }
     }
 
     /// Fetches the records of a shared zone that the shared sync engine did not deliver.
@@ -993,13 +1071,18 @@
       }
       .filter { $0.recordType != CKRecord.SystemType.share }
       .map(\.recordID)
+      try Task.checkCancellation()
 
+      // NB: Match on record name alone. A record moved out of this zone since the listing keeps its
+      //     name but has its metadata in another zone, and fetching it from here again would undo
+      //     the move.
       var missingRecordIDs: [CKRecord.ID] = []
       for start in stride(from: 0, to: recordIDs.count, by: 500) {
         let batch = Array(recordIDs[start..<min(start + 500, recordIDs.count)])
+        let batchRecordNames = batch.map(\.recordName)
         let knownRecordNames = try await metadatabase.read { db in
           try SyncMetadata
-            .findAll(batch)
+            .where { $0.recordName.in(batchRecordNames) }
             .select(\.recordName)
             .fetchAll(db)
         }
@@ -1024,6 +1107,10 @@
         }
       }
       guard !missingRecords.isEmpty
+      else { return }
+      try Task.checkCancellation()
+      // NB: The sync engine may have stopped, and its local data been cleared, while this ran.
+      guard isRunning
       else { return }
 
       await handleFetchedRecordZoneChanges(modifications: missingRecords, syncEngine: syncEngine)

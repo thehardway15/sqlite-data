@@ -1271,11 +1271,103 @@
         }
 
         try await acceptShare()
+        await syncEngine.waitForMissingRecords()
         assertQuery(RemindersList.select(\.title), database: userDatabase.database) {
           """
           ┌────────────┐
           │ "Personal" │
           └────────────┘
+          """
+        }
+        assertQuery(Reminder.select(\.title).order(by: \.id), database: userDatabase.database) {
+          """
+          ┌───────────────┐
+          │ "Get milk"    │
+          │ "Take a walk" │
+          └───────────────┘
+          """
+        }
+      }
+
+      /// When the root record comes back with the regular fetch (the owner changed it, as happens
+      /// when sharing again), the records that did not change still arrive, in the background.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func acceptShareAgainFetchesUnchangedRecordsInBackground() async throws {
+        let externalZone = CKRecordZone(
+          zoneID: CKRecordZone.ID(
+            zoneName: "external.zone",
+            ownerName: "external.owner"
+          )
+        )
+        try await syncEngine.modifyRecordZones(scope: .shared, saving: [externalZone]).notify()
+
+        let remindersListRecord = CKRecord(
+          recordType: RemindersList.tableName,
+          recordID: RemindersList.recordID(for: 1, zoneID: externalZone.zoneID)
+        )
+        remindersListRecord.setValue(1, forKey: "id", at: now)
+        remindersListRecord.setValue("Personal", forKey: "title", at: now)
+        let share = CKShare(
+          rootRecord: remindersListRecord,
+          shareID: CKRecord.ID(
+            recordName: "share-\(remindersListRecord.recordID.recordName)",
+            zoneID: remindersListRecord.recordID.zoneID
+          )
+        )
+        let reminderRecords = [(1, "Get milk"), (2, "Take a walk")].map { id, title in
+          let record = CKRecord(
+            recordType: Reminder.tableName,
+            recordID: Reminder.recordID(for: id, zoneID: externalZone.zoneID)
+          )
+          record.setValue(id, forKey: "id", at: now)
+          record.setValue(title, forKey: "title", at: now)
+          record.setValue(0, forKey: "isCompleted", at: now)
+          record.setValue(1, forKey: "remindersListID", at: now)
+          record.parent = CKRecord.Reference(record: remindersListRecord, action: .none)
+          return record
+        }
+        _ = try syncEngine.modifyRecords(
+          scope: .shared,
+          saving: [share, remindersListRecord] + reminderRecords
+        )
+
+        func acceptShare() async throws {
+          let freshRemindersListRecord = try syncEngine.shared.database.record(
+            for: remindersListRecord.recordID
+          )
+          let freshShare =
+            (try? syncEngine.shared.database.record(for: share.recordID) as? CKShare)
+            ?? CKShare(rootRecord: freshRemindersListRecord, shareID: share.recordID)
+          try await syncEngine.acceptShare(
+            metadata: ShareMetadata(
+              containerIdentifier: container.containerIdentifier!,
+              hierarchicalRootRecordID: freshRemindersListRecord.recordID,
+              rootRecord: freshRemindersListRecord,
+              share: freshShare
+            )
+          )
+        }
+
+        try await acceptShare()
+        await syncEngine.waitForMissingRecords()
+        try await userDatabase.userWrite { db in
+          try RemindersList.find(1).delete().execute(db)
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .shared)
+
+        let changedRemindersListRecord = try syncEngine.shared.database.record(
+          for: remindersListRecord.recordID
+        )
+        changedRemindersListRecord.setValue("Family", forKey: "title", at: now + 1)
+        _ = try syncEngine.modifyRecords(scope: .shared, saving: [changedRemindersListRecord])
+
+        try await acceptShare()
+        await syncEngine.waitForMissingRecords()
+        assertQuery(RemindersList.select(\.title), database: userDatabase.database) {
+          """
+          ┌──────────┐
+          │ "Family" │
+          └──────────┘
           """
         }
         assertQuery(Reminder.select(\.title).order(by: \.id), database: userDatabase.database) {
