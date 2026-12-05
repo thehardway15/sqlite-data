@@ -1454,9 +1454,14 @@
           try RemindersList.insert { RemindersList(id: 2, title: "Own") }.execute(db)
         }
         try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        // NB: More records than one deletion batch.
+        let manyReminders = (100..<(100 + SyncEngine.deletionBatchSize + 100)).map {
+          Reminder(id: $0, title: "Item \($0)", remindersListID: 1)
+        }
         try await userDatabase.userWrite { db in
           try Reminder.find(1).update { $0.title = "Get oat milk" }.execute(db)
           try Reminder.find(2).update { $0.title = "Buy rye bread" }.execute(db)
+          try Reminder.insert { manyReminders }.execute(db)
         }
 
         let leftReminderID = Reminder.recordID(for: 1, zoneID: externalZone.zoneID)
@@ -1529,6 +1534,11 @@
           try await syncEngine.metadatabase.read { db in
             try SyncMetadata.findAll(leftRecordIDs).fetchCount(db)
           } == 0
+        )
+        #expect(
+          try await syncEngine.metadatabase.read { db in
+            try SyncMetadata.where { $0.recordType.eq(Reminder.tableName) }.fetchCount(db)
+          } == 1
         )
         assertQuery(UnsyncedRecordID.select(\.recordName), database: syncEngine.metadatabase) {
           """

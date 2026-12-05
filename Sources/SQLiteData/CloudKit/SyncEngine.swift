@@ -1121,14 +1121,19 @@
           guard let table = tablesByName[recordType], let primaryKeys = primaryKeysByRecordType[recordType]
           else { continue }
           func open<T: PrimaryKeyedTable>(_: some SynchronizableTable<T>) throws {
-            try T.unscoped.where { #sql("\($0.primaryKey)").in(primaryKeys) }.delete().execute(db)
+            for primaryKeys in primaryKeys.chunked(into: Self.deletionBatchSize) {
+              try T.unscoped.where { #sql("\($0.primaryKey)").in(primaryKeys) }.delete().execute(db)
+            }
           }
           try open(table)
         }
 
         let treeRecordIDs = Set(tree.map { CKRecord.ID(recordName: $0.recordName, zoneID: zoneID) })
-        try SyncMetadata.findAll(treeRecordIDs).delete().execute(db)
-        try UnsyncedRecordID.findAll(treeRecordIDs).delete().execute(db)
+        // NB: Batched to stay under SQLite's limit on bound parameters (3 per record ID).
+        for recordIDs in Array(treeRecordIDs).chunked(into: Self.deletionBatchSize) {
+          try SyncMetadata.findAll(recordIDs).delete().execute(db)
+          try UnsyncedRecordID.findAll(recordIDs).delete().execute(db)
+        }
         let recordIDs = treeRecordIDs.union([share.recordID])
 
         let pendingRowIDs =
@@ -1143,7 +1148,7 @@
               nil
             }
           }
-        if !pendingRowIDs.isEmpty {
+        for pendingRowIDs in pendingRowIDs.chunked(into: Self.deletionBatchSize) {
           let rowIDs: QueryFragment = pendingRowIDs.map { "\(bind: $0)" }.joined(separator: ", ")
           try PendingRecordZoneChange
             .where { _ in #sql("rowid IN (\(rowIDs))") }
@@ -1175,6 +1180,8 @@
         sharedSyncEngine.state.remove(pendingRecordZoneChanges: pendingChanges)
       }
     }
+
+    package static var deletionBatchSize: Int { 500 }
 
     private struct MissingRecordsTask {
       let id: UUID
@@ -3054,6 +3061,11 @@
 
     func databaseDidRollback(_ db: Database) {
       syncEngine?.databaseDidRollback()
+    }
+  }
+  extension Array {
+    fileprivate func chunked(into size: Int) -> [ArraySlice<Element>] {
+      stride(from: 0, to: count, by: size).map { self[$0..<Swift.min($0 + size, count)] }
     }
   }
 #endif
