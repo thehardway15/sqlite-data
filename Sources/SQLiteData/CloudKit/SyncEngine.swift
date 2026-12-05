@@ -1029,6 +1029,153 @@
       }
     }
 
+    /// Deletes this device's copy of a share that the current user left.
+    ///
+    /// When a participant leaves a share, for example with "Remove Me" in
+    /// `UICloudSharingController`, the shared `CKSyncEngine` only learns about it from a database
+    /// fetch, which it makes on launch or after a push. A manual ``fetchChanges(_:)`` does not
+    /// make one, so the left share's records stay on the device until then. Call this once you
+    /// know the user left, such as when fetching the share fails with `CKError.unknownItem`, to
+    /// delete them right away.
+    ///
+    /// Only the share's root record and its descendants are deleted, so other shares from the
+    /// same owner, which can live in the same zone, are kept. As when the sync engine deletes a
+    /// zone, rows that cascade from them through foreign keys, such as private tables, go too.
+    /// Their pending changes, including ones not yet handed to the sync engine, and records
+    /// deferred until their parent arrives, are discarded, and nothing is sent to CloudKit.
+    ///
+    /// The local data is deleted even when the sync engine is stopped, but then its saved state
+    /// keeps its pending changes. A batch already being sent and records already being fetched
+    /// for the share are not stopped either. Such leftovers are harmless: changes to records
+    /// with no local metadata are dropped, and CloudKit refuses changes to a share the user
+    /// left.
+    ///
+    /// - Parameter share: The share that was left. Shares owned by the current user are ignored.
+    public func deleteLocalData(forLeftShare share: CKShare) async throws {
+      let zoneID = share.recordID.zoneID
+      guard zoneID.ownerName != CKCurrentUserDefaultName
+      else {
+        reportIssue("Attempting to delete the local data of a share owned by the current user.")
+        return
+      }
+      let (deletedRecordIDs, wasLastShareInZone) = try await userDatabase.write {
+        db -> (Set<CKRecord.ID>, Bool) in
+        let zoneMetadata = SyncMetadata.where {
+          $0.zoneName.eq(zoneID.zoneName) && $0.ownerName.eq(zoneID.ownerName)
+        }
+        let sharedRoots =
+          try zoneMetadata
+          .where(\.isShared)
+          .select { ($0.recordName, $0.share) }
+          .fetchAll(db)
+        guard
+          let rootRecordName = sharedRoots.first(where: { $0.1?.recordID == share.recordID })?.0
+        else { return ([], false) }
+
+        // NB: (recordName, recordType, primaryKey); deferred records have no row yet.
+        typealias Node = (recordName: String, row: (recordType: String, primaryKey: String)?)
+        let records =
+          try zoneMetadata
+          .select { ($0.recordName, $0.parentRecordName, $0.recordType, $0.recordPrimaryKey) }
+          .fetchAll(db)
+        var childrenByParent: [String: [Node]] = [:]
+        var rootRecord: Node?
+        for (recordName, parentRecordName, recordType, primaryKey) in records {
+          let node: Node = (recordName, (recordType, primaryKey))
+          if recordName == rootRecordName {
+            rootRecord = node
+          }
+          if let parentRecordName {
+            childrenByParent[parentRecordName, default: []].append(node)
+          }
+        }
+        let deferredRecords =
+          try UnsyncedRecordID
+          .where { $0.zoneName.eq(zoneID.zoneName) && $0.ownerName.eq(zoneID.ownerName) }
+          .select { ($0.recordName, $0.record) }
+          .fetchAll(db)
+        for (recordName, record) in deferredRecords {
+          if let parentRecordName = record?.parent?.recordID.recordName {
+            childrenByParent[parentRecordName, default: []].append((recordName, nil))
+          }
+        }
+        guard let rootRecord
+        else { return ([], false) }
+        var tree = [rootRecord]
+        var visited: Set<String> = [rootRecord.recordName]
+        var index = 0
+        while index < tree.count {
+          for child in childrenByParent[tree[index].recordName] ?? []
+          where visited.insert(child.recordName).inserted {
+            tree.append(child)
+          }
+          index += 1
+        }
+
+        let primaryKeysByRecordType = Dictionary(grouping: tree.compactMap(\.row), by: \.recordType)
+          .mapValues { $0.map(\.primaryKey) }
+        let recordTypes = primaryKeysByRecordType.keys.sorted {
+          topologicallyAscending(lhsTableName: $0, rhsTableName: $1, rootFirst: false)
+        }
+        for recordType in recordTypes {
+          guard let table = tablesByName[recordType], let primaryKeys = primaryKeysByRecordType[recordType]
+          else { continue }
+          func open<T: PrimaryKeyedTable>(_: some SynchronizableTable<T>) throws {
+            try T.unscoped.where { #sql("\($0.primaryKey)").in(primaryKeys) }.delete().execute(db)
+          }
+          try open(table)
+        }
+
+        let treeRecordIDs = Set(tree.map { CKRecord.ID(recordName: $0.recordName, zoneID: zoneID) })
+        try SyncMetadata.findAll(treeRecordIDs).delete().execute(db)
+        try UnsyncedRecordID.findAll(treeRecordIDs).delete().execute(db)
+        let recordIDs = treeRecordIDs.union([share.recordID])
+
+        let pendingRowIDs =
+          try PendingRecordZoneChange
+          .select { (#sql("rowid", as: Int.self), $0.pendingRecordZoneChange) }
+          .fetchAll(db)
+          .compactMap { rowID, change -> Int? in
+            switch change {
+            case .saveRecord(let recordID), .deleteRecord(let recordID):
+              recordIDs.contains(recordID) ? rowID : nil
+            @unknown default:
+              nil
+            }
+          }
+        if !pendingRowIDs.isEmpty {
+          let rowIDs: QueryFragment = pendingRowIDs.map { "\(bind: $0)" }.joined(separator: ", ")
+          try PendingRecordZoneChange
+            .where { _ in #sql("rowid IN (\(rowIDs))") }
+            .delete()
+            .execute(db)
+        }
+        return (recordIDs, sharedRoots.count == 1)
+      }
+      guard !deletedRecordIDs.isEmpty
+      else { return }
+
+      if wasLastShareInZone {
+        missingRecordsTasks.withValue {
+          $0[zoneID]?.task.cancel()
+          $0[zoneID] = nil
+        }
+      }
+      guard let sharedSyncEngine = syncEngines.shared
+      else { return }
+      let pendingChanges = sharedSyncEngine.state.pendingRecordZoneChanges.filter {
+        switch $0 {
+        case .saveRecord(let recordID), .deleteRecord(let recordID):
+          deletedRecordIDs.contains(recordID)
+        @unknown default:
+          false
+        }
+      }
+      if !pendingChanges.isEmpty {
+        sharedSyncEngine.state.remove(pendingRecordZoneChanges: pendingChanges)
+      }
+    }
+
     private struct MissingRecordsTask {
       let id: UUID
       let task: Task<Void, Never>

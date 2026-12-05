@@ -1380,6 +1380,180 @@
         }
       }
 
+      /// After leaving a share, its records can be deleted from the device right away, without
+      /// waiting for the shared engine to see the share gone. Another share from the same owner
+      /// in the same zone, and the user's own records, stay.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func deleteLocalDataForLeftShare() async throws {
+        let externalZone = CKRecordZone(
+          zoneID: CKRecordZone.ID(
+            zoneName: "external.zone",
+            ownerName: "external.owner"
+          )
+        )
+        try await syncEngine.modifyRecordZones(scope: .shared, saving: [externalZone]).notify()
+
+        func acceptSharedList(
+          id: Int,
+          title: String,
+          reminderID: Int,
+          reminderTitle: String
+        ) async throws -> CKShare {
+          let remindersListRecord = CKRecord(
+            recordType: RemindersList.tableName,
+            recordID: RemindersList.recordID(for: id, zoneID: externalZone.zoneID)
+          )
+          remindersListRecord.setValue(id, forKey: "id", at: now)
+          remindersListRecord.setValue(title, forKey: "title", at: now)
+          let share = CKShare(
+            rootRecord: remindersListRecord,
+            shareID: CKRecord.ID(
+              recordName: "share-\(remindersListRecord.recordID.recordName)",
+              zoneID: remindersListRecord.recordID.zoneID
+            )
+          )
+          let reminderRecord = CKRecord(
+            recordType: Reminder.tableName,
+            recordID: Reminder.recordID(for: reminderID, zoneID: externalZone.zoneID)
+          )
+          reminderRecord.setValue(reminderID, forKey: "id", at: now)
+          reminderRecord.setValue(reminderTitle, forKey: "title", at: now)
+          reminderRecord.setValue(0, forKey: "isCompleted", at: now)
+          reminderRecord.setValue(id, forKey: "remindersListID", at: now)
+          reminderRecord.parent = CKRecord.Reference(record: remindersListRecord, action: .none)
+          _ = try syncEngine.modifyRecords(
+            scope: .shared,
+            saving: [share, remindersListRecord, reminderRecord]
+          )
+
+          let freshShare = try #require(
+            try syncEngine.shared.database.record(for: share.recordID) as? CKShare
+          )
+          let freshRemindersListRecord = try syncEngine.shared.database.record(
+            for: remindersListRecord.recordID
+          )
+          try await syncEngine.acceptShare(
+            metadata: ShareMetadata(
+              containerIdentifier: container.containerIdentifier!,
+              hierarchicalRootRecordID: freshRemindersListRecord.recordID,
+              rootRecord: freshRemindersListRecord,
+              share: freshShare
+            )
+          )
+          await syncEngine.waitForMissingRecords()
+          return freshShare
+        }
+
+        let leftShare = try await acceptSharedList(
+          id: 1, title: "Personal", reminderID: 1, reminderTitle: "Get milk"
+        )
+        _ = try await acceptSharedList(
+          id: 3, title: "Family", reminderID: 2, reminderTitle: "Buy bread"
+        )
+        try await userDatabase.userWrite { db in
+          try RemindersList.insert { RemindersList(id: 2, title: "Own") }.execute(db)
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await userDatabase.userWrite { db in
+          try Reminder.find(1).update { $0.title = "Get oat milk" }.execute(db)
+          try Reminder.find(2).update { $0.title = "Buy rye bread" }.execute(db)
+        }
+
+        let leftReminderID = Reminder.recordID(for: 1, zoneID: externalZone.zoneID)
+        let keptReminderID = Reminder.recordID(for: 2, zoneID: externalZone.zoneID)
+        // NB: Records deferred until their parent arrives, one under each share.
+        func deferredReminder(id: Int, listID: Int) -> CKRecord {
+          let record = CKRecord(
+            recordType: Reminder.tableName,
+            recordID: Reminder.recordID(for: id, zoneID: externalZone.zoneID)
+          )
+          record.parent = CKRecord.Reference(
+            recordID: RemindersList.recordID(for: listID, zoneID: externalZone.zoneID),
+            action: .none
+          )
+          return record
+        }
+        let deferredRecords = [
+          UnsyncedRecordID(record: deferredReminder(id: 9, listID: 1)),
+          UnsyncedRecordID(record: deferredReminder(id: 8, listID: 3)),
+        ]
+        try await userDatabase.userWrite { db in
+          try UnsyncedRecordID.insert { deferredRecords }.execute(db)
+        }
+        let leftRecordIDs: Set<CKRecord.ID> = [
+          RemindersList.recordID(for: 1, zoneID: externalZone.zoneID),
+          leftReminderID,
+        ]
+        func pendingRecordIDs() -> Set<CKRecord.ID> {
+          Set(
+            syncEngine.shared.state.pendingRecordZoneChanges.compactMap {
+              switch $0 {
+              case .saveRecord(let recordID), .deleteRecord(let recordID):
+                recordID
+              @unknown default:
+                nil
+              }
+            }
+          )
+        }
+        try #require(pendingRecordIDs().isSuperset(of: [leftReminderID, keptReminderID]))
+        try #require(
+          try await syncEngine.metadatabase.read { db in
+            try SyncMetadata.findAll(leftRecordIDs).fetchCount(db)
+          } == 2
+        )
+
+        try await syncEngine.deleteLocalData(forLeftShare: leftShare)
+
+        assertQuery(
+          RemindersList.order(by: \.id).select(\.title),
+          database: userDatabase.database
+        ) {
+          """
+          ┌──────────┐
+          │ "Own"    │
+          │ "Family" │
+          └──────────┘
+          """
+        }
+        assertQuery(Reminder.select(\.title), database: userDatabase.database) {
+          """
+          ┌─────────────────┐
+          │ "Buy rye bread" │
+          └─────────────────┘
+          """
+        }
+        #expect(!pendingRecordIDs().contains(leftReminderID))
+        #expect(pendingRecordIDs().contains(keptReminderID))
+        #expect(
+          try await syncEngine.metadatabase.read { db in
+            try SyncMetadata.findAll(leftRecordIDs).fetchCount(db)
+          } == 0
+        )
+        assertQuery(UnsyncedRecordID.select(\.recordName), database: syncEngine.metadatabase) {
+          """
+          ┌───────────────┐
+          │ "8:reminders" │
+          └───────────────┘
+          """
+        }
+
+        try await syncEngine.processPendingRecordZoneChanges(scope: .shared)
+        #expect(
+          try syncEngine.shared.database.record(for: keptReminderID).encryptedValues["title"]
+            as? String
+            == "Buy rye bread"
+        )
+        #expect(
+          try syncEngine.shared.database.record(for: leftReminderID).encryptedValues["title"]
+            as? String
+            == "Get milk"
+        )
+        try await userDatabase.userWrite { db in
+          try UnsyncedRecordID.delete().execute(db)
+        }
+      }
+
       @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
       @Test func acceptShareCreateReminder() async throws {
         let externalZone = CKRecordZone(
