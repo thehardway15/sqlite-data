@@ -85,6 +85,8 @@
     }
 
     package func sendChanges(_ options: CKSyncEngine.SendChangesOptions) async throws {
+      // NB: Emulates the 'willSendChanges' event that starts a send operation.
+      parentSyncEngine.releaseRecordsHeldUntilNextSend(scope: database.databaseScope)
       if !state.pendingDatabaseChanges.isEmpty {
         try await parentSyncEngine.processPendingDatabaseChanges(scope: database.databaseScope)
       }

@@ -122,6 +122,31 @@
       }
 
       @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(arguments: [false, true])
+      func saveTransaction_ParentRejected(childFirst: Bool) async throws {
+        let parent = CKRecord(recordType: "Parent", recordID: CKRecord.ID(recordName: "Parent"))
+        let child = CKRecord(recordType: "Child", recordID: CKRecord.ID(recordName: "Child"))
+        child.parent = CKRecord.Reference(record: parent, action: .none)
+        syncEngine.private.database.state.withValue {
+          $0.rejectedRecordIDs = [parent.recordID: .quotaExceeded]
+        }
+
+        let (saveRecordResults, _) = try syncEngine.private.database.modifyRecords(
+          saving: childFirst ? [child, parent] : [parent, child],
+          deleting: [],
+          atomically: false
+        )
+        let parentError = #expect(throws: CKError.self) {
+          try saveRecordResults[parent.recordID]?.get()
+        }
+        #expect(parentError == CKError(.quotaExceeded))
+        let childError = #expect(throws: CKError.self) {
+          try saveRecordResults[child.recordID]?.get()
+        }
+        #expect(childError == CKError(.referenceViolation))
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
       @Test func saveTransaction_ChildNoParent() async throws {
         let parent = CKRecord(recordType: "Parent", recordID: CKRecord.ID(recordName: "Parent"))
         let child = CKRecord(recordType: "Child", recordID: CKRecord.ID(recordName: "Child"))

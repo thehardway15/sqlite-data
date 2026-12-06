@@ -51,6 +51,9 @@
     private let missingRecordsTasks = LockIsolated<[CKRecordZone.ID: MissingRecordsTask]>([:])
     private let quotaExceeded = LockIsolated([CKDatabase.Scope.private: false, .shared: false])
     private let retriedUnconfirmedParentRecordIDs = LockIsolated<Set<CKRecord.ID>>([])
+    private let recordIDsHeldUntilNextSend = LockIsolated<[CKDatabase.Scope: Set<CKRecord.ID>]>(
+      [:]
+    )
     #if DEBUG && canImport(DeveloperToolsSupport)
       private let previewTimerTask = LockIsolated<Task<Void, Never>?>(nil)
     #endif
@@ -679,13 +682,85 @@
         $0.databaseScope.is(#bind(scope))
           .or(#bind(scope, as: CKDatabase.Scope?.RawRepresentation.self).is(nil))
       }
-      let changes =
-        try scopedPendingRecordZoneChanges
-        .order { _ in #sql("rowid") }
-        .select(\.pendingRecordZoneChange)
-        .fetchAll(db)
-      try scopedPendingRecordZoneChanges.delete().execute(db)
-      return changes
+      let heldRecordIDs = recordIDsHeldUntilNextSend.withValue { heldRecordIDs in
+        scope.map { heldRecordIDs[$0] ?? [] }
+          ?? heldRecordIDs.values.reduce(into: Set<CKRecord.ID>()) { $0.formUnion($1) }
+      }
+      let changes: [CKSyncEngine.PendingRecordZoneChange]
+      if heldRecordIDs.isEmpty {
+        changes =
+          try scopedPendingRecordZoneChanges
+          .order { _ in #sql("rowid") }
+          .select(\.pendingRecordZoneChange)
+          .fetchAll(db)
+        try scopedPendingRecordZoneChanges.delete().execute(db)
+      } else {
+        // NB: Saves deferred after a 'referenceViolation' stay in the local queue until the next
+        //     send operation starts. Otherwise every batch of the current send would take them
+        //     again, and a parent that keeps failing would be sent over and over.
+        let rows =
+          try scopedPendingRecordZoneChanges
+          .order { _ in #sql("rowid") }
+          .select { (#sql("rowid", as: Int.self), $0.pendingRecordZoneChange) }
+          .fetchAll(db)
+          .filter { _, change in
+            guard case .saveRecord(let recordID) = change else { return true }
+            return !heldRecordIDs.contains(recordID)
+          }
+        for rows in rows.chunked(into: Self.deletionBatchSize) {
+          let rowIDs: QueryFragment = rows.map { "\(bind: $0.0)" }.joined(separator: ", ")
+          try PendingRecordZoneChange
+            .where { _ in #sql("rowid IN (\(rowIDs))") }
+            .delete()
+            .execute(db)
+        }
+        changes = rows.map(\.1)
+      }
+      return try withoutSavesOfDeletedRecords(changes, db: db)
+    }
+
+    /// Drops saves of records deleted locally (or no longer tracked) since the save was queued.
+    ///
+    /// A stale save would replace the record's pending delete in the sync engine's state, and the
+    /// record would then survive on the server.
+    private func withoutSavesOfDeletedRecords(
+      _ changes: [CKSyncEngine.PendingRecordZoneChange],
+      db: Database
+    ) throws -> [CKSyncEngine.PendingRecordZoneChange] {
+      let savedRecordIDs = changes.compactMap { change -> CKRecord.ID? in
+        guard case .saveRecord(let recordID) = change else { return nil }
+        return recordID
+      }
+      guard !savedRecordIDs.isEmpty
+      else { return changes }
+      var liveRecordIDs: Set<CKRecord.ID> = []
+      // NB: Batched to stay under SQLite's limit on bound parameters (3 per record ID).
+      for recordIDs in Array(Set(savedRecordIDs)).chunked(into: Self.deletionBatchSize) {
+        let rows =
+          try SyncMetadata
+          .findAll(recordIDs)
+          .where { !$0._isDeleted }
+          .select { ($0.recordName, $0.zoneName, $0.ownerName) }
+          .fetchAll(db)
+        for (recordName, zoneName, ownerName) in rows {
+          liveRecordIDs.insert(
+            CKRecord.ID(
+              recordName: recordName,
+              zoneID: CKRecordZone.ID(zoneName: zoneName, ownerName: ownerName)
+            )
+          )
+        }
+      }
+      return changes.filter { change in
+        guard case .saveRecord(let recordID) = change else { return true }
+        return liveRecordIDs.contains(recordID)
+      }
+    }
+
+    /// Lets saves deferred after a 'referenceViolation' go out again. Called when a send
+    /// operation starts.
+    package func releaseRecordsHeldUntilNextSend(scope: CKDatabase.Scope) {
+      recordIDsHeldUntilNextSend.withValue { $0[scope] = nil }
     }
 
     private func addToSyncEngines(
@@ -1424,6 +1499,7 @@
         }
 
       case .willSendChanges:
+        releaseRecordsHeldUntilNextSend(scope: syncEngine.database.databaseScope)
         await MainActor.run {
           sendingChangesCount += 1
         }
@@ -2102,25 +2178,41 @@
           //     the child, and everything cascading from it, while the parent still exists locally.
           //     Keep the child and send it again together with its parent instead.
           if let parentRecordID = failedRecord.parent?.recordID {
-            if savedRecordIDs.contains(parentRecordID) {
-              // NB: The parent reached the server in this same batch.
-              newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
-              continue
-            }
-            if await isAwaitingFirstUpload(parentRecordID) {
-              let isFirstRetry = retriedUnconfirmedParentRecordIDs.withValue {
-                $0.insert(parentRecordID).inserted
-              }
-              if isFirstRetry, !failedRecordIDs.contains(parentRecordID) {
-                // NB: The parent was not part of this batch. Send both again now; parents sort
-                //     before their children.
-                newPendingRecordZoneChanges.append(.saveRecord(parentRecordID))
+            let parentState: LocalRecordState =
+              savedRecordIDs.contains(parentRecordID)
+              ? .uploaded
+              : await localRecordState(of: parentRecordID)
+            let keepsChild =
+              savedRecordIDs.contains(parentRecordID)
+              || parentState == .awaitingFirstUpload
+              || parentState == .unreadable
+            if keepsChild {
+              // NB: The result may arrive after the user deleted the record locally. Its pending
+              //     delete must win over a new save.
+              guard await localRecordState(of: failedRecord.recordID) != .deleted
+              else { continue }
+
+              if savedRecordIDs.contains(parentRecordID) {
+                // NB: The parent reached the server in this same batch.
                 newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
-              } else {
-                // NB: The parent itself failed to save, or was already retried. Do not hammer
-                //     the server: both wait in the local queue and go out with the next send.
-                deferredRecordIDs.append(parentRecordID)
+              } else if parentState == .unreadable {
+                // NB: Never apply the 'ON DELETE' action without knowing the parent's state.
                 deferredRecordIDs.append(failedRecord.recordID)
+              } else {
+                let isFirstRetry = retriedUnconfirmedParentRecordIDs.withValue {
+                  $0.insert(parentRecordID).inserted
+                }
+                if isFirstRetry, !failedRecordIDs.contains(parentRecordID) {
+                  // NB: The parent was not part of this batch. Send both again now; parents sort
+                  //     before their children.
+                  newPendingRecordZoneChanges.append(.saveRecord(parentRecordID))
+                  newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
+                } else {
+                  // NB: The parent itself failed to save, or was already retried. Do not hammer
+                  //     the server: both wait in the local queue until the next send operation.
+                  deferredRecordIDs.append(parentRecordID)
+                  deferredRecordIDs.append(failedRecord.recordID)
+                }
               }
               continue
             }
@@ -2228,6 +2320,10 @@
       }
 
       if !deferredRecordIDs.isEmpty {
+        let scope = syncEngine.database.databaseScope
+        recordIDsHeldUntilNextSend.withValue { [deferredRecordIDs] in
+          $0[scope, default: []].formUnion(deferredRecordIDs)
+        }
         await withErrorReporting(.sqliteDataCloudKitFailure) {
           try await userDatabase.write { [deferredRecordIDs] db in
             try PendingRecordZoneChange.insert {
@@ -2511,21 +2607,36 @@
       }
     }
 
-    /// Whether a record exists locally but the server has never confirmed a save of it.
-    ///
-    /// Only records returned by the server carry a change tag. A last known server record without
-    /// one was built locally for a send that never succeeded.
-    private func isAwaitingFirstUpload(_ recordID: CKRecord.ID) async -> Bool {
+    private enum LocalRecordState {
+      /// The record exists locally, but the server has never confirmed a save of it.
+      case awaitingFirstUpload
+      /// The record exists locally, and the server confirmed it (or its server record was
+      /// cleared, see below).
+      case uploaded
+      /// The record was deleted locally, or is not tracked.
+      case deleted
+      /// The record's metadata could not be read.
+      case unreadable
+    }
+
+    private func localRecordState(of recordID: CKRecord.ID) async -> LocalRecordState {
       await withErrorReporting(.sqliteDataCloudKitFailure) {
-        try await metadatabase.read { db in
+        try await metadatabase.read { db -> LocalRecordState in
           guard
             let metadata = try SyncMetadata.find(recordID).fetchOne(db),
             !metadata._isDeleted
-          else { return false }
-          return !(metadata.lastKnownServerRecord?.hasServerChangeTag ?? false)
+          else { return .deleted }
+          // NB: A record put in a batch gets a last known server record right away, built locally
+          //     (see 'nextRecordZoneChangeBatch'), and only records returned by the server carry a
+          //     change tag. So a tagless last known server record means the server never
+          //     confirmed a save. A missing one is not treated as such: it is also what
+          //     'clearServerRecord' leaves on a record the server did confirm.
+          guard let lastKnownServerRecord = metadata.lastKnownServerRecord
+          else { return .uploaded }
+          return lastKnownServerRecord.hasServerChangeTag ? .uploaded : .awaitingFirstUpload
         }
       }
-        ?? false
+        ?? .unreadable
     }
 
     private func refreshLastKnownServerRecord(_ record: CKRecord) async {

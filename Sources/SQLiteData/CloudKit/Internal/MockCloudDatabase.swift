@@ -23,6 +23,8 @@
       /// Record types the server rejects on save, e.g. with 'invalidArguments' when a record type
       /// was not deployed to the Production schema.
       package var rejectedRecordTypes: [CKRecord.RecordType: CKError.Code] = [:]
+      /// Records the server rejects on save with the given error.
+      package var rejectedRecordIDs: [CKRecord.ID: CKError.Code] = [:]
       package var rateLimit: Int
       package var rateLimitDuration: Duration
       fileprivate var requestTimestamps: [AnyClock<Duration>.Instant] = []
@@ -152,8 +154,12 @@
 
         switch savePolicy {
         case .ifServerRecordUnchanged:
-          for recordToSave in recordsToSave {
-            if let code = state.rejectedRecordTypes[recordToSave.recordType] {
+          // NB: Save parents before their children so that a child's 'referenceViolation' reflects
+          //     its parent's result, whatever the order of the records in the batch.
+          for recordToSave in recordsToSave.parentsFirst {
+            if let code = state.rejectedRecordIDs[recordToSave.recordID]
+              ?? state.rejectedRecordTypes[recordToSave.recordType]
+            {
               saveResults[recordToSave.recordID] = .failure(CKError(code))
               continue
             }
@@ -192,11 +198,9 @@
             func saveRecordToDatabase() {
               let hasReferenceViolation =
                 recordToSave.parent.map { parent in
-                  let parentFailedToSave =
-                    saveResults[parent.recordID].map { (try? $0.get()) == nil } ?? false
-                  return state.storage[parent.recordID.zoneID]?.records[parent.recordID] == nil
+                  state.storage[parent.recordID.zoneID]?.records[parent.recordID] == nil
                     && (!recordsToSave.contains { $0.recordID == parent.recordID }
-                      || parentFailedToSave)
+                      || saveResults[parent.recordID].map { (try? $0.get()) == nil } ?? false)
                 }
                 ?? false
               guard !hasReferenceViolation
@@ -526,6 +530,26 @@
       values.reduce(into: 0) { total, zone in
         total += zone.records.count
       }
+    }
+  }
+  @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+  extension [CKRecord] {
+    fileprivate var parentsFirst: [CKRecord] {
+      var remaining = self
+      var ordered: [CKRecord] = []
+      while !remaining.isEmpty {
+        let remainingIDs = Set(remaining.map(\.recordID))
+        let ready = remaining.filter { record in
+          record.parent.map { !remainingIDs.contains($0.recordID) } ?? true
+        }
+        // NB: A cycle of parent references: keep the remaining records in their order.
+        guard !ready.isEmpty
+        else { return ordered + remaining }
+        let readyIDs = Set(ready.map(\.recordID))
+        ordered += ready
+        remaining.removeAll { readyIDs.contains($0.recordID) }
+      }
+      return ordered
     }
   }
 #endif
