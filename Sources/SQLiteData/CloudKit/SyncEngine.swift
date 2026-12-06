@@ -50,6 +50,7 @@
     private let startTask = LockIsolated<Task<Void, Never>?>(nil)
     private let missingRecordsTasks = LockIsolated<[CKRecordZone.ID: MissingRecordsTask]>([:])
     private let quotaExceeded = LockIsolated([CKDatabase.Scope.private: false, .shared: false])
+    private let retriedUnconfirmedParentRecordIDs = LockIsolated<Set<CKRecord.ID>>([])
     #if DEBUG && canImport(DeveloperToolsSupport)
       private let previewTimerTask = LockIsolated<Task<Void, Never>?>(nil)
     #endif
@@ -2050,9 +2051,13 @@
       for savedRecord in savedRecords {
         await refreshLastKnownServerRecord(savedRecord)
       }
+      let savedRecordIDs = Set(savedRecords.map(\.recordID))
+      let failedRecordIDs = Set(failedRecordSaves.map(\.record.recordID))
+      retriedUnconfirmedParentRecordIDs.withValue { $0.subtract(savedRecordIDs) }
 
       var newPendingRecordZoneChanges: [CKSyncEngine.PendingRecordZoneChange] = []
       var newPendingDatabaseChanges: [CKSyncEngine.PendingDatabaseChange] = []
+      var deferredRecordIDs: [CKRecord.ID] = []
       defer {
         syncEngine.state.add(pendingDatabaseChanges: newPendingDatabaseChanges)
         syncEngine.state.add(pendingRecordZoneChanges: newPendingRecordZoneChanges)
@@ -2090,6 +2095,36 @@
           await clearServerRecord()
 
         case .referenceViolation:
+          // NB: The server does not have this record's parent. That only means the parent was
+          //     deleted (on another device) if the server ever confirmed it. A parent the server
+          //     never confirmed was never uploaded: its save failed (quota, a schema not deployed
+          //     to Production, ...) or was lost. Applying the 'ON DELETE' action would then delete
+          //     the child, and everything cascading from it, while the parent still exists locally.
+          //     Keep the child and send it again together with its parent instead.
+          if let parentRecordID = failedRecord.parent?.recordID {
+            if savedRecordIDs.contains(parentRecordID) {
+              // NB: The parent reached the server in this same batch.
+              newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
+              continue
+            }
+            if await isAwaitingFirstUpload(parentRecordID) {
+              let isFirstRetry = retriedUnconfirmedParentRecordIDs.withValue {
+                $0.insert(parentRecordID).inserted
+              }
+              if isFirstRetry, !failedRecordIDs.contains(parentRecordID) {
+                // NB: The parent was not part of this batch. Send both again now; parents sort
+                //     before their children.
+                newPendingRecordZoneChanges.append(.saveRecord(parentRecordID))
+                newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
+              } else {
+                // NB: The parent itself failed to save, or was already retried. Do not hammer
+                //     the server: both wait in the local queue and go out with the next send.
+                deferredRecordIDs.append(parentRecordID)
+                deferredRecordIDs.append(failedRecord.recordID)
+              }
+              continue
+            }
+          }
           guard
             let recordPrimaryKey = failedRecord.recordID.recordPrimaryKey,
             let table = tablesByName[failedRecord.recordType],
@@ -2189,6 +2224,22 @@
         #endif
         @unknown default:
           continue
+        }
+      }
+
+      if !deferredRecordIDs.isEmpty {
+        await withErrorReporting(.sqliteDataCloudKitFailure) {
+          try await userDatabase.write { [deferredRecordIDs] db in
+            try PendingRecordZoneChange.insert {
+              for recordID in deferredRecordIDs {
+                PendingRecordZoneChange(
+                  .saveRecord(recordID),
+                  databaseScope: recordID.zoneID.databaseScope
+                )
+              }
+            }
+            .execute(db)
+          }
         }
       }
 
@@ -2458,6 +2509,23 @@
         }
         try open(table)
       }
+    }
+
+    /// Whether a record exists locally but the server has never confirmed a save of it.
+    ///
+    /// Only records returned by the server carry a change tag. A last known server record without
+    /// one was built locally for a send that never succeeded.
+    private func isAwaitingFirstUpload(_ recordID: CKRecord.ID) async -> Bool {
+      await withErrorReporting(.sqliteDataCloudKitFailure) {
+        try await metadatabase.read { db in
+          guard
+            let metadata = try SyncMetadata.find(recordID).fetchOne(db),
+            !metadata._isDeleted
+          else { return false }
+          return !(metadata.lastKnownServerRecord?.hasServerChangeTag ?? false)
+        }
+      }
+        ?? false
     }
 
     private func refreshLastKnownServerRecord(_ record: CKRecord) async {

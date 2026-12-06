@@ -410,6 +410,268 @@
         }
       }
 
+      // * The server rejects lists, e.g. their record type was not deployed to Production.
+      // * Local client creates a list and a reminder in it. In the same batch the list fails with
+      //   'invalidArguments' and the reminder with 'referenceViolation'.
+      // => The reminder is kept and waits locally instead of being re-sent right away.
+      // * The server accepts lists again and the user adds another reminder.
+      // => The list and both reminders are uploaded.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func addListAndReminder_ServerRejectsList() async throws {
+        syncEngine.private.database.state.withValue {
+          $0.rejectedRecordTypes = [RemindersList.tableName: .invalidArguments]
+        }
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "Personal")
+            Reminder(id: 1, title: "Get milk", remindersListID: 1)
+          }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        try await userDatabase.read { db in
+          try #expect(
+            Reminder.all.fetchAll(db) == [Reminder(id: 1, title: "Get milk", remindersListID: 1)]
+          )
+        }
+        #expect(syncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+        #expect(
+          syncEngine.private.database.state.withValue {
+            $0.storage.values.allSatisfy(\.records.isEmpty)
+          }
+        )
+
+        syncEngine.private.database.state.withValue { $0.rejectedRecordTypes = [:] }
+        try await userDatabase.userWrite { db in
+          try Reminder.insert { Reminder(id: 2, title: "Get bread", remindersListID: 1) }
+            .execute(db)
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        try await userDatabase.read { db in
+          try #expect(
+            Reminder.order(by: \.id).fetchAll(db) == [
+              Reminder(id: 1, title: "Get milk", remindersListID: 1),
+              Reminder(id: 2, title: "Get bread", remindersListID: 1),
+            ]
+          )
+        }
+        assertInlineSnapshot(of: container, as: .customDump) {
+          """
+          MockCloudContainer(
+            privateCloudDatabase: MockCloudDatabase(
+              databaseScope: .private,
+              storage: [
+                [0]: CKRecord(
+                  recordID: CKRecord.ID(1:reminders/zone/__defaultOwner__),
+                  recordType: "reminders",
+                  parent: CKReference(recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__)),
+                  share: nil,
+                  id: 1,
+                  isCompleted: 0,
+                  remindersListID: 1,
+                  title: "Get milk"
+                ),
+                [1]: CKRecord(
+                  recordID: CKRecord.ID(2:reminders/zone/__defaultOwner__),
+                  recordType: "reminders",
+                  parent: CKReference(recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__)),
+                  share: nil,
+                  id: 2,
+                  isCompleted: 0,
+                  remindersListID: 1,
+                  title: "Get bread"
+                ),
+                [2]: CKRecord(
+                  recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__),
+                  recordType: "remindersLists",
+                  parent: nil,
+                  share: nil,
+                  id: 1,
+                  title: "Personal"
+                )
+              ]
+            ),
+            sharedCloudDatabase: MockCloudDatabase(
+              databaseScope: .shared,
+              storage: []
+            )
+          )
+          """
+        }
+      }
+
+      // * The server rejects lists, e.g. their record type was not deployed to Production.
+      // * Local client creates a list. Its save fails and is not retried.
+      // * Later, local client adds a reminder to the list. It is sent alone and fails with
+      //   'referenceViolation'.
+      // => The reminder is kept, and it is sent once more together with the list.
+      // => That fails again, and both wait locally instead of being re-sent right away.
+      // * The server accepts lists again and the user adds another reminder.
+      // => The list and both reminders are uploaded.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func addReminderToListRejectedByServer() async throws {
+        syncEngine.private.database.state.withValue {
+          $0.rejectedRecordTypes = [RemindersList.tableName: .invalidArguments]
+        }
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "Personal")
+          }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        #expect(syncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+
+        try await userDatabase.userWrite { db in
+          try Reminder.insert { Reminder(id: 1, title: "Get milk", remindersListID: 1) }
+            .execute(db)
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        #expect(
+          syncEngine.private.state.pendingRecordZoneChanges == [
+            .saveRecord(RemindersList.recordID(for: 1)),
+            .saveRecord(Reminder.recordID(for: 1)),
+          ]
+        )
+
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        #expect(syncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+        #expect(
+          syncEngine.private.database.state.withValue {
+            $0.storage.values.allSatisfy(\.records.isEmpty)
+          }
+        )
+        try await userDatabase.read { db in
+          try #expect(
+            Reminder.all.fetchAll(db) == [Reminder(id: 1, title: "Get milk", remindersListID: 1)]
+          )
+        }
+
+        syncEngine.private.database.state.withValue { $0.rejectedRecordTypes = [:] }
+        try await userDatabase.userWrite { db in
+          try Reminder.insert { Reminder(id: 2, title: "Get bread", remindersListID: 1) }
+            .execute(db)
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        try await userDatabase.read { db in
+          try #expect(
+            Reminder.order(by: \.id).fetchAll(db) == [
+              Reminder(id: 1, title: "Get milk", remindersListID: 1),
+              Reminder(id: 2, title: "Get bread", remindersListID: 1),
+            ]
+          )
+        }
+        assertInlineSnapshot(of: container, as: .customDump) {
+          """
+          MockCloudContainer(
+            privateCloudDatabase: MockCloudDatabase(
+              databaseScope: .private,
+              storage: [
+                [0]: CKRecord(
+                  recordID: CKRecord.ID(1:reminders/zone/__defaultOwner__),
+                  recordType: "reminders",
+                  parent: CKReference(recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__)),
+                  share: nil,
+                  id: 1,
+                  isCompleted: 0,
+                  remindersListID: 1,
+                  title: "Get milk"
+                ),
+                [1]: CKRecord(
+                  recordID: CKRecord.ID(2:reminders/zone/__defaultOwner__),
+                  recordType: "reminders",
+                  parent: CKReference(recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__)),
+                  share: nil,
+                  id: 2,
+                  isCompleted: 0,
+                  remindersListID: 1,
+                  title: "Get bread"
+                ),
+                [2]: CKRecord(
+                  recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__),
+                  recordType: "remindersLists",
+                  parent: nil,
+                  share: nil,
+                  id: 1,
+                  title: "Personal"
+                )
+              ]
+            ),
+            sharedCloudDatabase: MockCloudDatabase(
+              databaseScope: .shared,
+              storage: []
+            )
+          )
+          """
+        }
+      }
+
+      // * Local client creates a list. Its save fails and is not retried (e.g. it was lost).
+      // * Local client adds a reminder to the list. It is sent alone and fails with
+      //   'referenceViolation'.
+      // => The reminder is kept, and the list and reminder are uploaded on the next send.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func addReminderToListThatWasNeverUploaded() async throws {
+        syncEngine.private.database.state.withValue {
+          $0.rejectedRecordTypes = [RemindersList.tableName: .invalidArguments]
+        }
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "Personal")
+          }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        syncEngine.private.database.state.withValue { $0.rejectedRecordTypes = [:] }
+
+        try await userDatabase.userWrite { db in
+          try Reminder.insert { Reminder(id: 1, title: "Get milk", remindersListID: 1) }
+            .execute(db)
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        #expect(syncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+        try await userDatabase.read { db in
+          try #expect(
+            Reminder.all.fetchAll(db) == [Reminder(id: 1, title: "Get milk", remindersListID: 1)]
+          )
+        }
+        assertInlineSnapshot(of: container, as: .customDump) {
+          """
+          MockCloudContainer(
+            privateCloudDatabase: MockCloudDatabase(
+              databaseScope: .private,
+              storage: [
+                [0]: CKRecord(
+                  recordID: CKRecord.ID(1:reminders/zone/__defaultOwner__),
+                  recordType: "reminders",
+                  parent: CKReference(recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__)),
+                  share: nil,
+                  id: 1,
+                  isCompleted: 0,
+                  remindersListID: 1,
+                  title: "Get milk"
+                ),
+                [1]: CKRecord(
+                  recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__),
+                  recordType: "remindersLists",
+                  parent: nil,
+                  share: nil,
+                  id: 1,
+                  title: "Personal"
+                )
+              ]
+            ),
+            sharedCloudDatabase: MockCloudDatabase(
+              databaseScope: .shared,
+              storage: []
+            )
+          )
+          """
+        }
+      }
+
       // * The user's iCloud storage is full.
       // * Local client creates a list and a reminder in it. Both saves fail with
       //   'quotaExceeded' and wait until a later save succeeds.

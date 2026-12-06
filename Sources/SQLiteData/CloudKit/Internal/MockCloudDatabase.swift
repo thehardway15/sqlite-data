@@ -20,6 +20,9 @@
       var assets: [AssetID: Data] = [:]
       var deletedRecords: [(CKRecord.ID, CKRecord.RecordType)] = []
       package var quota: Int
+      /// Record types the server rejects on save, e.g. with 'invalidArguments' when a record type
+      /// was not deployed to the Production schema.
+      package var rejectedRecordTypes: [CKRecord.RecordType: CKError.Code] = [:]
       package var rateLimit: Int
       package var rateLimitDuration: Duration
       fileprivate var requestTimestamps: [AnyClock<Duration>.Instant] = []
@@ -150,6 +153,10 @@
         switch savePolicy {
         case .ifServerRecordUnchanged:
           for recordToSave in recordsToSave {
+            if let code = state.rejectedRecordTypes[recordToSave.recordType] {
+              saveResults[recordToSave.recordID] = .failure(CKError(code))
+              continue
+            }
             if let share = recordToSave as? CKShare {
               let isSavingRootRecord = recordsToSave.contains(where: {
                 $0.share?.recordID == share.recordID
@@ -185,8 +192,11 @@
             func saveRecordToDatabase() {
               let hasReferenceViolation =
                 recordToSave.parent.map { parent in
-                  state.storage[parent.recordID.zoneID]?.records[parent.recordID] == nil
-                    && !recordsToSave.contains { $0.recordID == parent.recordID }
+                  let parentFailedToSave =
+                    saveResults[parent.recordID].map { (try? $0.get()) == nil } ?? false
+                  return state.storage[parent.recordID.zoneID]?.records[parent.recordID] == nil
+                    && (!recordsToSave.contains { $0.recordID == parent.recordID }
+                      || parentFailedToSave)
                 }
                 ?? false
               guard !hasReferenceViolation
