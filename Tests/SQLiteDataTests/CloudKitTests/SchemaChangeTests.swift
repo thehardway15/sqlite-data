@@ -907,6 +907,74 @@
         }
       }
 
+      // * Records of two tables this client does not know yet are synchronized: an album and
+      //   its cover, whose primary key is also its foreign key to the album.
+      // * The client is upgraded with both tables, listed child first.
+      // => The replay restores the album before its cover, so both rows are restored.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func newTablesWithForeignKey_ReplayParentsFirst() async throws {
+        try await withDependencies {
+          $0.currentTime.now += 60
+        } operation: {
+          let albumRecord = CKRecord(recordType: "albums", recordID: Album.recordID(for: 1))
+          albumRecord.setValue(1, forKey: "id", at: now)
+          albumRecord.setValue("Firsts", forKey: "title", at: now)
+          let coverRecord = CKRecord(
+            recordType: "albumCovers",
+            recordID: AlbumCover.recordID(for: 1)
+          )
+          coverRecord.setValue(1, forKey: "albumID", at: now)
+          coverRecord.setValue("First smile", forKey: "caption", at: now)
+          coverRecord.parent = CKRecord.Reference(record: albumRecord, action: .none)
+
+          try await syncEngine.modifyRecords(
+            scope: .private,
+            saving: [albumRecord, coverRecord]
+          )
+          .notify()
+          syncEngine.stop()
+
+          try await userDatabase.userWrite { db in
+            try #sql(
+              """
+              CREATE TABLE "albums" (
+                "id" INTEGER PRIMARY KEY NOT NULL,
+                "title" TEXT NOT NULL
+              )
+              """
+            )
+            .execute(db)
+            try #sql(
+              """
+              CREATE TABLE "albumCovers" (
+                "albumID" INTEGER PRIMARY KEY NOT NULL
+                  REFERENCES "albums"("id") ON DELETE CASCADE,
+                "caption" TEXT NOT NULL
+              )
+              """
+            )
+            .execute(db)
+          }
+
+          let relaunchedSyncEngine = try await SyncEngine(
+            container: syncEngine.container,
+            userDatabase: syncEngine.userDatabase,
+            tables: syncEngine.tables
+              + [SynchronizedTable(for: AlbumCover.self), SynchronizedTable(for: Album.self)],
+            privateTables: syncEngine.privateTables
+          )
+          defer { _ = relaunchedSyncEngine }
+
+          try await userDatabase.read { db in
+            expectNoDifference(try Album.fetchAll(db), [Album(id: 1, title: "Firsts")])
+            expectNoDifference(
+              try AlbumCover.fetchAll(db),
+              [AlbumCover(albumID: 1, caption: "First smile")]
+            )
+          }
+        }
+      }
+
       @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
       @Test func outsideRecord() async throws {
         let customRecord = CKRecord(
@@ -977,5 +1045,19 @@ private struct RemindersListWithPosition: Equatable, Identifiable {
     let id: Int
     var image: Data
     var caption = ""
+  }
+
+  @Table
+  private struct Album: Equatable, Identifiable {
+    let id: Int
+    var title = ""
+  }
+
+  @Table
+  private struct AlbumCover: Equatable, Identifiable {
+    @Column(primaryKey: true)
+    let albumID: Album.ID
+    var caption = ""
+    var id: Album.ID { albumID }
   }
 #endif

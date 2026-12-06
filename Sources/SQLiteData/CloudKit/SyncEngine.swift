@@ -863,10 +863,20 @@
       previousRecordTypeByTableName: [String: RecordType],
       currentRecordTypeByTableName: [String: RecordType]
     ) async throws {
-      let tablesWithChangedSchemas = currentRecordTypeByTableName.filter { tableName, recordType in
-        previousRecordTypeByTableName[tableName]?.schema != recordType.schema
-      }
+      // NB: Replay parents before their children. A child row (e.g. one whose primary key is
+      //     also its foreign key) upserted before its parent violates the foreign key, and the
+      //     error would abort the replay before the new schema is cached.
+      let tablesWithChangedSchemas = currentRecordTypeByTableName
+        .filter { tableName, recordType in
+          previousRecordTypeByTableName[tableName]?.schema != recordType.schema
+        }
+        .sorted { lhs, rhs in
+          topologicallyAscending(lhsTableName: lhs.key, rhsTableName: rhs.key, rootFirst: true)
+        }
 
+      // NB: A table that fails does not stop the others. The first error is rethrown at the end,
+      //     so the schema is not cached and the whole replay runs again on the next launch.
+      var firstError: (any Error)?
       for (tableName, currentRecordType) in tablesWithChangedSchemas {
         guard let table = tablesByName[tableName]
         else { continue }
@@ -916,7 +926,14 @@
             }
           }
         }
-        try await open(table)
+        do {
+          try await open(table)
+        } catch {
+          firstError = firstError ?? error
+        }
+      }
+      if let firstError {
+        throw firstError
       }
     }
 
