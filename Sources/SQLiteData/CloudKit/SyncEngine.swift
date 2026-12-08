@@ -641,6 +641,31 @@
       try await fetchChanges(fetchOptions)
     }
 
+    /// Sends again the changes iCloud refused because the account's storage was full.
+    ///
+    /// Changes refused with a `quotaExceeded` error wait in the local database until a later save
+    /// in the same database succeeds or the sync engine starts again. Call this method when the
+    /// user may have freed up space, such as when the app returns to the foreground while
+    /// ``SyncEngineDelegate/syncEngine(_:quotaExceeded:scope:)`` last reported `true`, so those
+    /// changes don't wait for the next local edit.
+    ///
+    /// It does nothing while no database is over its quota. If the storage is still full, the
+    /// changes are refused again and keep waiting.
+    public func resendChangesRefusedForQuota() async throws {
+      await startTask.withValue(\.self)?.value
+      guard isRunning
+      else { return }
+      let scopes = quotaExceeded.withValue { quotaExceeded in
+        quotaExceeded.filter(\.value).map(\.key)
+      }
+      guard !scopes.isEmpty
+      else { return }
+      for scope in scopes {
+        try await enqueueLocallyPendingChanges(scope: scope)
+      }
+      try await sendChanges()
+    }
+
     private func cacheUserTables(recordTypes: [RecordType]) async throws {
       try await userDatabase.write { db in
         try RecordType

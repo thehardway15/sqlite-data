@@ -566,6 +566,79 @@
           )
         }
       }
+
+      @Test(.taskLocal($quota, 0), .taskLocal($syncEngineDelegate, QuotaExceededDelegate()))
+      func resendChangesRefusedForQuota() async throws {
+        let delegate = try #require(syncEngine.delegate as? QuotaExceededDelegate)
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "Personal")
+          }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        delegate.state.withValue {
+          #expect($0 == [QuotaExceededDelegate.State(quotaExceeded: true, scope: .private)])
+        }
+
+        // Still full: the change is refused again and keeps waiting.
+        try await syncEngine.resendChangesRefusedForQuota()
+        assertInlineSnapshot(of: container, as: .customDump) {
+          """
+          MockCloudContainer(
+            privateCloudDatabase: MockCloudDatabase(
+              databaseScope: .private,
+              storage: []
+            ),
+            sharedCloudDatabase: MockCloudDatabase(
+              databaseScope: .shared,
+              storage: []
+            )
+          )
+          """
+        }
+        delegate.state.withValue {
+          #expect($0 == [QuotaExceededDelegate.State(quotaExceeded: true, scope: .private)])
+        }
+
+        // Space freed up: the change goes out without waiting for a local edit.
+        syncEngine.private.database.state.withValue { $0.quota = 1 }
+        try await syncEngine.resendChangesRefusedForQuota()
+        assertInlineSnapshot(of: container, as: .customDump) {
+          """
+          MockCloudContainer(
+            privateCloudDatabase: MockCloudDatabase(
+              databaseScope: .private,
+              storage: [
+                [0]: CKRecord(
+                  recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__),
+                  recordType: "remindersLists",
+                  parent: nil,
+                  share: nil,
+                  id: 1,
+                  title: "Personal"
+                )
+              ]
+            ),
+            sharedCloudDatabase: MockCloudDatabase(
+              databaseScope: .shared,
+              storage: []
+            )
+          )
+          """
+        }
+        delegate.state.withValue {
+          #expect(
+            $0 == [
+              QuotaExceededDelegate.State(quotaExceeded: true, scope: .private),
+              QuotaExceededDelegate.State(quotaExceeded: false, scope: .private),
+            ]
+          )
+        }
+
+        // Nothing is over its quota any more: resending does nothing.
+        try await syncEngine.resendChangesRefusedForQuota()
+        delegate.state.withValue { #expect($0.count == 2) }
+      }
     }
   }
 
