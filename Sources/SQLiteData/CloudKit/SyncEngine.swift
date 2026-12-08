@@ -736,9 +736,10 @@
           .fetchAll(db)
         try scopedPendingRecordZoneChanges.delete().execute(db)
       } else {
-        // NB: Saves deferred after a 'referenceViolation' stay in the local queue until the next
-        //     send operation starts. Otherwise every batch of the current send would take them
-        //     again, and a parent that keeps failing would be sent over and over.
+        // NB: Held saves (deferred after a 'referenceViolation', or refused for quota when the
+        //     batch provider asks) stay in the local queue until the next send operation starts.
+        //     Otherwise every batch of the current send would take them again, and a save that
+        //     keeps failing would be sent over and over.
         let rows =
           try scopedPendingRecordZoneChanges
           .order { _ in #sql("rowid") }
@@ -798,8 +799,8 @@
       }
     }
 
-    /// Lets saves deferred after a 'referenceViolation' go out again. Called when a send
-    /// operation starts.
+    /// Lets saves deferred after a 'referenceViolation' or refused for quota go out again.
+    /// Called when a send operation starts.
     package func releaseRecordsHeldUntilNextSend(scope: CKDatabase.Scope) {
       recordIDsHeldUntilNextSend.withValue { $0[scope] = nil }
       recordIDsHeldForQuota.withValue { $0[scope] = nil }
@@ -2497,7 +2498,9 @@
           isExceeded: false,
           scope: syncEngine.database.databaseScope
         )
-        // NB: Saves refused for quota earlier in this send are held; there's space again.
+        // NB: Saves refused for quota earlier in this send are held; a save went through, so
+        //     try them again. In the shared scope they may belong to another owner whose
+        //     iCloud is still full: then they're refused and held once more.
         recordIDsHeldForQuota.withValue { $0[syncEngine.database.databaseScope] = nil }
         await withErrorReporting(.sqliteDataCloudKitFailure) {
           try await enqueueLocallyPendingChanges(scope: syncEngine.database.databaseScope)
