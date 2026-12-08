@@ -639,6 +639,37 @@
         try await syncEngine.resendChangesRefusedForQuota()
         delegate.state.withValue { #expect($0.count == 2) }
       }
+
+      // * iCloud is full. Local client creates a list, and the sync engine keeps asking for
+      //   batches within one send operation, like CKSyncEngine does.
+      // => The list is sent once, then the send operation ends.
+      // * Space is freed up.
+      // => The next send operation sends it again.
+      @Test(.taskLocal($quota, 0), .taskLocal($syncEngineDelegate, QuotaExceededDelegate()))
+      func quotaExceeded_NoResendWithinOneSend() async throws {
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "Personal")
+          }
+        }
+
+        syncEngine.private.state.hasPendingUntrackedChanges = true
+        var batchCount = 0
+        while syncEngine.private.state.hasPendingUntrackedChanges, batchCount < 10 {
+          try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+          batchCount += 1
+        }
+        #expect(batchCount == 2)
+        #expect(syncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+
+        syncEngine.private.database.state.withValue { $0.quota = 1 }
+        try await syncEngine.sendChanges()
+        #expect(
+          syncEngine.private.database.state.withValue {
+            $0.storage.values.reduce(0) { $0 + $1.records.count }
+          } == 1
+        )
+      }
     }
   }
 

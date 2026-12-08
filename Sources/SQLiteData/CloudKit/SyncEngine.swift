@@ -54,6 +54,7 @@
     private let recordIDsHeldUntilNextSend = LockIsolated<[CKDatabase.Scope: Set<CKRecord.ID>]>(
       [:]
     )
+    private let recordIDsHeldForQuota = LockIsolated<[CKDatabase.Scope: Set<CKRecord.ID>]>([:])
     #if DEBUG && canImport(DeveloperToolsSupport)
       private let previewTimerTask = LockIsolated<Task<Void, Never>?>(nil)
     #endif
@@ -692,24 +693,39 @@
       }
     }
 
-    private func enqueueLocallyPendingChanges(scope: CKDatabase.Scope? = nil) async throws {
+    private func enqueueLocallyPendingChanges(
+      scope: CKDatabase.Scope? = nil,
+      holdingSavesRefusedForQuota: Bool = false
+    ) async throws {
       let pendingRecordZoneChanges = try await userDatabase.write { db in
-        try takePendingRecordZoneChanges(scope: scope, db: db)
+        try takePendingRecordZoneChanges(
+          scope: scope,
+          holdingSavesRefusedForQuota: holdingSavesRefusedForQuota,
+          db: db
+        )
       }
       addToSyncEngines(pendingRecordZoneChanges: pendingRecordZoneChanges)
     }
 
     private func takePendingRecordZoneChanges(
       scope: CKDatabase.Scope?,
+      holdingSavesRefusedForQuota: Bool = false,
       db: Database
     ) throws -> [CKSyncEngine.PendingRecordZoneChange] {
       let scopedPendingRecordZoneChanges = PendingRecordZoneChange.where {
         $0.databaseScope.is(#bind(scope))
           .or(#bind(scope, as: CKDatabase.Scope?.RawRepresentation.self).is(nil))
       }
-      let heldRecordIDs = recordIDsHeldUntilNextSend.withValue { heldRecordIDs in
-        scope.map { heldRecordIDs[$0] ?? [] }
-          ?? heldRecordIDs.values.reduce(into: Set<CKRecord.ID>()) { $0.formUnion($1) }
+      @Sendable func recordIDs(_ held: inout [CKDatabase.Scope: Set<CKRecord.ID>]) -> Set<CKRecord.ID> {
+        scope.map { held[$0] ?? [] }
+          ?? held.values.reduce(into: Set<CKRecord.ID>()) { $0.formUnion($1) }
+      }
+      var heldRecordIDs = recordIDsHeldUntilNextSend.withValue(recordIDs)
+      // NB: Saves iCloud refused for quota are held only from the batches of the current send,
+      //     so the send doesn't ask a full iCloud for them over and over. A local edit, the
+      //     engine's start, a manual resend and a successful save still take them.
+      if holdingSavesRefusedForQuota {
+        heldRecordIDs.formUnion(recordIDsHeldForQuota.withValue(recordIDs))
       }
       let changes: [CKSyncEngine.PendingRecordZoneChange]
       if heldRecordIDs.isEmpty {
@@ -786,6 +802,7 @@
     /// operation starts.
     package func releaseRecordsHeldUntilNextSend(scope: CKDatabase.Scope) {
       recordIDsHeldUntilNextSend.withValue { $0[scope] = nil }
+      recordIDsHeldForQuota.withValue { $0[scope] = nil }
     }
 
     private func addToSyncEngines(
@@ -1725,7 +1742,10 @@
       syncEngine: any SyncEngineProtocol
     ) async -> [CKSyncEngine.PendingRecordZoneChange] {
       await withErrorReporting(.sqliteDataCloudKitFailure) {
-        try await enqueueLocallyPendingChanges(scope: syncEngine.database.databaseScope)
+        try await enqueueLocallyPendingChanges(
+          scope: syncEngine.database.databaseScope,
+          holdingSavesRefusedForQuota: true
+        )
       }
       var changes = syncEngine.state.pendingRecordZoneChanges.filter(options.scope.contains)
       guard !changes.isEmpty
@@ -2176,6 +2196,7 @@
       var newPendingRecordZoneChanges: [CKSyncEngine.PendingRecordZoneChange] = []
       var newPendingDatabaseChanges: [CKSyncEngine.PendingDatabaseChange] = []
       var deferredRecordIDs: [CKRecord.ID] = []
+      var quotaRefusedRecordIDs: [CKRecord.ID] = []
       defer {
         syncEngine.state.add(pendingDatabaseChanges: newPendingDatabaseChanges)
         syncEngine.state.add(pendingRecordZoneChanges: newPendingRecordZoneChanges)
@@ -2331,17 +2352,10 @@
           break
 
         case .quotaExceeded:
-          await withErrorReporting {
-            try await userDatabase.write { db in
-              try PendingRecordZoneChange.insert {
-                PendingRecordZoneChange(
-                  .saveRecord(failedRecord.recordID),
-                  databaseScope: failedRecord.recordID.zoneID.databaseScope
-                )
-              }
-              .execute(db)
-            }
-          }
+          // NB: Held from the remaining batches of this send: otherwise the next batch would
+          //     take the save from the local queue again, and a full iCloud would refuse it
+          //     over and over.
+          quotaRefusedRecordIDs.append(failedRecord.recordID)
 
         case .networkFailure, .networkUnavailable, .zoneBusy, .serviceUnavailable,
           .notAuthenticated, .operationCancelled,
@@ -2361,15 +2375,18 @@
         }
       }
 
-      if !deferredRecordIDs.isEmpty {
+      if !deferredRecordIDs.isEmpty || !quotaRefusedRecordIDs.isEmpty {
         let scope = syncEngine.database.databaseScope
         recordIDsHeldUntilNextSend.withValue { [deferredRecordIDs] in
           $0[scope, default: []].formUnion(deferredRecordIDs)
         }
+        recordIDsHeldForQuota.withValue { [quotaRefusedRecordIDs] in
+          $0[scope, default: []].formUnion(quotaRefusedRecordIDs)
+        }
         await withErrorReporting(.sqliteDataCloudKitFailure) {
-          try await userDatabase.write { [deferredRecordIDs] db in
+          try await userDatabase.write { [deferredRecordIDs, quotaRefusedRecordIDs] db in
             try PendingRecordZoneChange.insert {
-              for recordID in deferredRecordIDs {
+              for recordID in deferredRecordIDs + quotaRefusedRecordIDs {
                 PendingRecordZoneChange(
                   .saveRecord(recordID),
                   databaseScope: recordID.zoneID.databaseScope
@@ -2480,6 +2497,8 @@
           isExceeded: false,
           scope: syncEngine.database.databaseScope
         )
+        // NB: Saves refused for quota earlier in this send are held; there's space again.
+        recordIDsHeldForQuota.withValue { $0[syncEngine.database.databaseScope] = nil }
         await withErrorReporting(.sqliteDataCloudKitFailure) {
           try await enqueueLocallyPendingChanges(scope: syncEngine.database.databaseScope)
         }
